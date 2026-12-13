@@ -187,7 +187,7 @@ int ms912x_fb_send_rect(struct drm_framebuffer *fb, const struct iosys_map *map,
 	int ret = 0, idx;
 	struct ms912x_device *ms912x = to_ms912x(fb->dev);
 	struct drm_device *drm = &ms912x->drm;
-	struct ms912x_usb_request *prev_request, *current_request;
+	struct ms912x_usb_request *current_request;
 	int x, width;
 
 	/* Seems like hardware can only update framebuffer 
@@ -202,11 +202,23 @@ int ms912x_fb_send_rect(struct drm_framebuffer *fb, const struct iosys_map *map,
 	rect->x2 = x + width;
 	current_request = &ms912x->requests[ms912x->current_request];
 
-	drm_dev_enter(drm, &idx);
+	if (!drm_dev_enter(drm, &idx))
+		return -ENODEV;
+
+	/* The target buffer must be free BEFORE we write into it: converting
+	 * into a buffer that is still being sent corrupts the image on screen.
+	 * Wait a little; if the USB bus is still busy, drop this frame (the
+	 * caller merges the rect and sends it with the next update).
+	 */
+	if (!wait_for_completion_timeout(&current_request->done,
+					 msecs_to_jiffies(20))) {
+		ret = -ETIMEDOUT;
+		goto dev_exit;
+	}
 
 	ret = drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE);
 	if (ret < 0)
-		goto dev_exit;
+		goto release_request;
 
     /* DEBUG: Identify format */
     {
@@ -224,20 +236,18 @@ int ms912x_fb_send_rect(struct drm_framebuffer *fb, const struct iosys_map *map,
 	
 	drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
 	if (ret < 0)
-		goto dev_exit;
+		goto release_request;
 
-	/* If the target buffer is still being sent, we must drop this frame 
-	 * to avoid overrunning the USB bus and causing lag.
-	 */
-	if (!wait_for_completion_timeout(&current_request->done, 0)) {
-		ret = -ETIMEDOUT;
-		goto dev_exit;
-	}
 	reinit_completion(&current_request->done);
 
 	current_request->transfer_len = width * 2 * drm_rect_height(rect) + 16;
-	queue_work(system_long_wq, &current_request->work);
+	queue_work(ms912x->wq, &current_request->work);
 	ms912x->current_request = (ms912x->current_request + 1) % 4;
+	goto dev_exit;
+
+release_request:
+	/* The wait above consumed the buffer; hand it back on failure. */
+	complete(&current_request->done);
 dev_exit:
 	drm_dev_exit(idx);
 	return ret;

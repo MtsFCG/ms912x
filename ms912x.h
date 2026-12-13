@@ -49,6 +49,12 @@ struct ms912x_device {
 	 */
 	int current_request;
 	struct ms912x_usb_request requests[4];
+
+	/* Ordered queue: transfers go out one at a time, in order.
+	 * Parallel usb_sg requests on the same bulk endpoint interleave
+	 * their URBs and corrupt the image.
+	 */
+	struct workqueue_struct *wq;
 };
 
 struct ms912x_request {

@@ -244,17 +244,22 @@ static int ms912x_usb_probe(struct usb_interface *interface,
 	/* This stops weird behavior in the device */
 	ms912x_set_resolution(ms912x, &ms912x_mode_list[0]);
 
+	ms912x->wq = alloc_ordered_workqueue("ms912x", WQ_HIGHPRI);
+	if (!ms912x->wq) {
+		ret = -ENOMEM;
+		goto err_put_device;
+	}
+
 	for (i = 0; i < 4; i++) {
 		ret = ms912x_init_request(ms912x, &ms912x->requests[i],
 					  2048 * 2048 * 2);
 		if (ret)
 			goto err_free_requests;
 		
-		/* Mark all but the first one as "done" so they can be used 
-		 * by the producer immediately.
+		/* All buffers start free so the producer can use them.
+		 * (Leaving request 0 not-done blocked every frame forever.)
 		 */
-		if (i > 0)
-			complete(&ms912x->requests[i].done);
+		complete(&ms912x->requests[i].done);
 	}
 
 	ret = ms912x_connector_init(ms912x);
@@ -286,6 +291,7 @@ static int ms912x_usb_probe(struct usb_interface *interface,
 err_free_requests:
 	for (i = 0; i < 4; i++)
 		ms912x_free_request(&ms912x->requests[i]);
+	destroy_workqueue(ms912x->wq);
 err_put_device:
 	put_device(ms912x->dmadev);
 	return ret;
@@ -302,6 +308,7 @@ static void ms912x_usb_disconnect(struct usb_interface *interface)
 		cancel_work_sync(&ms912x->requests[i].work);
 		ms912x_free_request(&ms912x->requests[i]);
 	}
+	destroy_workqueue(ms912x->wq);
 	drm_kms_helper_poll_fini(dev);
 	drm_dev_unplug(dev);
 	drm_atomic_helper_shutdown(dev);
