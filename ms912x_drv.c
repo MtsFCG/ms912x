@@ -23,6 +23,7 @@
 #include <linux/version.h>
 
 #include <linux/timer.h>
+#include <linux/vmalloc.h>
 
 static int ms912x_usb_suspend(struct usb_interface *interface,
 			      pm_message_t message)
@@ -131,6 +132,7 @@ static void ms912x_pipe_enable(struct drm_simple_display_pipe *pipe,
 	struct drm_display_mode *mode = &crtc_state->mode;
 
 	ms912x_power_on(ms912x);
+	ms912x->last_valid = false;
 
 	if (crtc_state->mode_changed) {
 		ms912x_set_resolution(ms912x, ms912x_get_mode(mode));
@@ -171,6 +173,73 @@ static void ms912x_merge_rects(struct drm_rect *dest, struct drm_rect *r1,
 	dest->y2 = max(r1->y2, r2->y2);
 }
 
+/*
+ * Compare the damaged area against the last frame sent and shrink *rect to
+ * what really changed. Returns false if nothing changed.
+ */
+static bool ms912x_diff_rect(struct ms912x_device *ms912x,
+			     struct drm_framebuffer *fb,
+			     const struct iosys_map *map, struct drm_rect *rect)
+{
+	unsigned int cpp = fb->format->cpp[0];
+	unsigned int spitch = fb->width * cpp;
+	const u8 *src = map->vaddr;
+	u8 *shadow = ms912x->last_frame;
+	int y, x1 = INT_MAX, x2 = -1, y1 = -1, y2 = -1;
+	size_t off, len, a, b;
+	bool changed = true;
+
+	if (!shadow || map->is_iomem || spitch * fb->height > MS912X_MAX_FRAME)
+		return true;
+	if (drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE))
+		return true;
+
+	if (!ms912x->last_valid || ms912x->last_w != fb->width ||
+	    ms912x->last_h != fb->height ||
+	    ms912x->last_fmt != fb->format->format) {
+		for (y = 0; y < fb->height; y++)
+			memcpy(shadow + y * spitch, src + y * fb->pitches[0],
+			       spitch);
+		ms912x->last_w = fb->width;
+		ms912x->last_h = fb->height;
+		ms912x->last_fmt = fb->format->format;
+		ms912x->last_valid = true;
+		drm_rect_init(rect, 0, 0, fb->width, fb->height);
+		goto out;
+	}
+
+	rect->x2 = min_t(int, rect->x2, fb->width);
+	rect->y2 = min_t(int, rect->y2, fb->height);
+	off = rect->x1 * cpp;
+	len = drm_rect_width(rect) * cpp;
+
+	for (y = rect->y1; y < rect->y2; y++) {
+		const u8 *s = src + y * fb->pitches[0] + off;
+		u8 *d = shadow + y * spitch + off;
+
+		if (!memcmp(s, d, len))
+			continue;
+		for (a = 0; a < len && s[a] == d[a]; a++)
+			;
+		for (b = len; b > a && s[b - 1] == d[b - 1]; b--)
+			;
+		x1 = min_t(int, x1, rect->x1 + a / cpp);
+		x2 = max_t(int, x2, rect->x1 + DIV_ROUND_UP(b, cpp));
+		if (y1 < 0)
+			y1 = y;
+		y2 = y + 1;
+		memcpy(d, s, len);
+	}
+
+	if (y1 < 0)
+		changed = false;
+	else
+		drm_rect_init(rect, x1, y1, x2 - x1, y2 - y1);
+out:
+	drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
+	return changed;
+}
+
 static void ms912x_pipe_update(struct drm_simple_display_pipe *pipe,
 			       struct drm_plane_state *old_state)
 {
@@ -185,6 +254,10 @@ static void ms912x_pipe_update(struct drm_simple_display_pipe *pipe,
 		 * rects of the last two frames.
 		 */
 		ms912x = to_ms912x(state->fb->dev);
+		if (!ms912x_diff_rect(ms912x, state->fb,
+				      &shadow_plane_state->data[0],
+				      &current_rect))
+			return; /* nothing really changed */
 		ms912x_merge_rects(&rect, &current_rect, &ms912x->update_rect);
 		if (ms912x_fb_send_rect(state->fb, &shadow_plane_state->data[0],
 					&rect)) {
@@ -250,6 +323,11 @@ static int ms912x_usb_probe(struct usb_interface *interface,
 		goto err_put_device;
 	}
 
+	/* Optional: without it we just send the damage the compositor reports */
+	ms912x->last_frame = vmalloc(MS912X_MAX_FRAME);
+	if (!ms912x->last_frame)
+		drm_warn(dev, "no memory for frame diffing");
+
 	for (i = 0; i < 4; i++) {
 		ret = ms912x_init_request(ms912x, &ms912x->requests[i],
 					  2048 * 2048 * 2);
@@ -292,6 +370,7 @@ err_free_requests:
 	for (i = 0; i < 4; i++)
 		ms912x_free_request(&ms912x->requests[i]);
 	destroy_workqueue(ms912x->wq);
+	vfree(ms912x->last_frame);
 err_put_device:
 	put_device(ms912x->dmadev);
 	return ret;
@@ -312,6 +391,8 @@ static void ms912x_usb_disconnect(struct usb_interface *interface)
 	drm_kms_helper_poll_fini(dev);
 	drm_dev_unplug(dev);
 	drm_atomic_helper_shutdown(dev);
+	vfree(ms912x->last_frame);
+	ms912x->last_frame = NULL;
 	put_device(ms912x->dmadev);
 	ms912x->dmadev = NULL;
 }

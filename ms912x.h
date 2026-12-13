@@ -34,6 +34,8 @@ struct ms912x_usb_request {
 	void *conversion_buffer;
 };
 
+#define MS912X_MAX_FRAME (2048 * 2048 * 4)
+
 struct ms912x_device {
 	struct drm_device drm;
 	struct usb_interface *intf;
@@ -55,6 +57,14 @@ struct ms912x_device {
 	 * their URBs and corrupt the image.
 	 */
 	struct workqueue_struct *wq;
+
+	/* Copy of the last frame sent, to compute the real damage.
+	 * Some compositors (KWin on a secondary GPU) always report full-screen
+	 * damage; sending 4 MB per cursor move saturates USB 2.0.
+	 */
+	u8 *last_frame;
+	bool last_valid;
+	u32 last_w, last_h, last_fmt;
 };
 
 struct ms912x_request {
