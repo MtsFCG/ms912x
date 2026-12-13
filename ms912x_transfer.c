@@ -1,17 +1,46 @@
-
 #include <linux/dma-buf.h>
+#include <linux/module.h>
 #include <linux/vmalloc.h>
-
 #include <linux/timer.h>
 
+#include <asm/fpu/api.h>
+
 #include <drm/drm_drv.h>
+#include <drm/drm_fourcc.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 
 #include "ms912x.h"
 
+/* Runtime knobs (/sys/module/ms912x/parameters), mostly for measuring. */
+int ms912x_param_merge_prev = 1;
+module_param_named(merge_prev, ms912x_param_merge_prev, int, 0644);
+MODULE_PARM_DESC(merge_prev, "Resend the previous update too: the device double buffers, without it areas flicker");
+
+int ms912x_param_nbufs = 1;
+module_param_named(nbufs, ms912x_param_nbufs, int, 0644);
+MODULE_PARM_DESC(nbufs, "Transfer buffers in flight (1-4)");
+
+int ms912x_param_gap = 16;
+module_param_named(gap, ms912x_param_gap, int, 0644);
+MODULE_PARM_DESC(gap, "Merge changed areas closer than this many pixels");
+
+static void ms912x_stat_max(atomic64_t *v, s64 val)
+{
+	s64 old = atomic64_read(v);
+
+	while (val > old) {
+		s64 cur = atomic64_cmpxchg(v, old, val);
+
+		if (cur == old)
+			break;
+		old = cur;
+	}
+}
+
 static void ms912x_request_timeout(struct timer_list *t)
 {
-	struct ms912x_usb_request *request = container_of(t, struct ms912x_usb_request, timer);
+	struct ms912x_usb_request *request =
+		container_of(t, struct ms912x_usb_request, timer);
 	usb_sg_cancel(&request->sgr);
 }
 
@@ -23,15 +52,34 @@ static void ms912x_request_work(struct work_struct *work)
 	struct usb_device *usbdev = interface_to_usbdev(ms912x->intf);
 	struct usb_sg_request *sgr = &request->sgr;
 	struct sg_table *transfer_sgt = &request->transfer_sgt;
+	ktime_t t0, t1;
+	s64 dt;
 
 	timer_setup(&request->timer, ms912x_request_timeout, 0);
-	usb_sg_init(sgr, usbdev, usb_sndbulkpipe(usbdev, 0x04), 0,
-		    transfer_sgt->sgl, transfer_sgt->nents,
-		    request->transfer_len, GFP_KERNEL);
-	mod_timer(&request->timer, jiffies + msecs_to_jiffies(5000));
-	usb_sg_wait(sgr);
-	timer_shutdown_sync(&request->timer);
+	t0 = ktime_get();
+	if (!usb_sg_init(sgr, usbdev, usb_sndbulkpipe(usbdev, 0x04), 0,
+			 transfer_sgt->sgl, transfer_sgt->nents,
+			 request->transfer_len, GFP_KERNEL)) {
+		mod_timer(&request->timer, jiffies + msecs_to_jiffies(5000));
+		usb_sg_wait(sgr);
+		timer_shutdown_sync(&request->timer);
+		if (sgr->status)
+			atomic64_inc(&ms912x->stats.errors);
+	} else {
+		atomic64_inc(&ms912x->stats.errors);
+	}
+	t1 = ktime_get();
+	dt = ktime_to_ns(ktime_sub(t1, t0));
+	atomic64_add(dt, &ms912x->stats.usb_ns);
+	ms912x_stat_max(&ms912x->stats.usb_max_ns, dt);
+	atomic64_add(ktime_to_ns(ktime_sub(t1, request->queued)),
+		     &ms912x->stats.lat_ns);
+	atomic64_inc(&ms912x->stats.transfers);
+	atomic64_add(request->transfer_len, &ms912x->stats.bytes);
+
 	complete(&request->done);
+	/* More may have changed while we were sending */
+	queue_work(system_highpri_wq, &ms912x->conv_work);
 }
 
 void ms912x_free_request(struct ms912x_usb_request *request)
@@ -40,8 +88,6 @@ void ms912x_free_request(struct ms912x_usb_request *request)
 		return;
 	sg_free_table(&request->transfer_sgt);
 	vfree(request->transfer_buffer);
-	kfree(request->conversion_buffer);
-	request->conversion_buffer = NULL;
 	request->transfer_buffer = NULL;
 	request->alloc_len = 0;
 }
@@ -58,12 +104,6 @@ int ms912x_init_request(struct ms912x_device *ms912x,
 	data = vmalloc_32(len);
 	if (!data)
 		return -ENOMEM;
-
-	request->conversion_buffer = kmalloc(2048 * 4, GFP_KERNEL);
-	if (!request->conversion_buffer) {
-		vfree(data);
-		return -ENOMEM;
-	}
 
 	num_pages = DIV_ROUND_UP(len, PAGE_SIZE);
 	pages = kmalloc_array(num_pages, sizeof(struct page *), GFP_KERNEL);
@@ -88,167 +128,234 @@ int ms912x_init_request(struct ms912x_device *ms912x,
 	INIT_WORK(&request->work, ms912x_request_work);
 	return 0;
 err_vfree:
-	kfree(request->conversion_buffer);
 	vfree(data);
 	return ret;
 }
 
-
-
 static const u8 ms912x_end_of_buffer[8] = { 0xff, 0xc0, 0x00, 0x00,
 					    0x00, 0x00, 0x00, 0x00 };
 
-static int ms912x_fb_xrgb8888_to_yuv422(struct ms912x_usb_request *request,
-					const struct iosys_map *src,
-					struct drm_framebuffer *fb,
-					struct drm_rect *rect)
+/*
+ * Write one block (header + pixels) for @rect, taken from the shadow copy,
+ * at @dst. @rect is in framebuffer coordinates and already aligned.
+ * Returns bytes written.
+ */
+static size_t ms912x_put_block(struct ms912x_device *ms912x, u8 *dst,
+			       const struct drm_rect *rect)
 {
-	void *dst = request->transfer_buffer;
-	struct ms912x_frame_update_header *header =
-		(struct ms912x_frame_update_header *)dst;
-	struct iosys_map fb_map;
-	int i, x, y1, y2, width;
-	void *temp_buffer = request->conversion_buffer;
-
-	y1 = rect->y1;
-	y2 = min((unsigned int)rect->y2, fb->height);
-	x = rect->x1;
-	width = drm_rect_width(rect);
-
-	/* Zero-Allocation: temp_buffer is pre-allocated in request->conversion_buffer */
+	struct ms912x_frame_update_header *header = (void *)dst;
+	const u8 *shadow = ms912x->last_frame;
+	unsigned int pitch = ms912x->last_pitch;
+	int x = rect->x1, y1 = rect->y1;
+	int w = drm_rect_width(rect), h = drm_rect_height(rect);
+	bool rgb = ms912x->last_fmt != DRM_FORMAT_UYVY;
+	int i;
 
 	header->header = cpu_to_be16(0xff00);
 	header->x = x / 16;
 	header->y = cpu_to_be16(y1);
-	header->width = width / 16;
-	header->height = cpu_to_be16(drm_rect_height(rect));
+	header->width = w / 16;
+	header->height = cpu_to_be16(h);
 	dst += sizeof(*header);
 
-	fb_map = IOSYS_MAP_INIT_OFFSET(src, y1 * fb->pitches[0]);
+	for (i = 0; i < h; i++) {
+		const u8 *row = shadow + (y1 + i) * pitch;
 
-	kernel_fpu_begin();
-	for (i = y1; i < y2; i++) {
-		/* Copiar línea al buffer temporal (sysram) para procesamiento seguro */
-		iosys_map_memcpy_from(temp_buffer, &fb_map, x * 4, width * 4);
-		
-		/* Procesar con AVX2 */
-		ms912x_xrgb_to_yuv422_avx2(dst, temp_buffer, width);
+		if (!rgb) {
+			memcpy(dst, row + rect->x1 * 2, w * 2);
+		} else {
+			const u32 *src = (const u32 *)row + rect->x1;
 
-		iosys_map_incr(&fb_map, fb->pitches[0]);
-		dst += width * 2;
+			/* Keep preemption off only for short stretches */
+			if (!(i & 31))
+				kernel_fpu_begin();
+			ms912x_xrgb_to_yuv422_avx2(dst, src, w);
+			if ((i & 31) == 31 || i == h - 1)
+				kernel_fpu_end();
+		}
+		dst += w * 2;
 	}
-	kernel_fpu_end();
-
-	/* Fin del buffer */
-	memcpy(dst, ms912x_end_of_buffer, sizeof(ms912x_end_of_buffer));
-	return 0;
+	return sizeof(*header) + (size_t)w * h * 2;
 }
 
-static int ms912x_fb_uyvy_to_uyvy(struct ms912x_usb_request *request,
-				  const struct iosys_map *src,
-				  struct drm_framebuffer *fb,
-				  struct drm_rect *rect)
+static void ms912x_bbox(struct drm_rect *dst, const struct drm_rect *a)
 {
-	void *dst = request->transfer_buffer;
-	struct ms912x_frame_update_header *header =
-		(struct ms912x_frame_update_header *)dst;
-	struct iosys_map fb_map;
-	int i, x, y1, y2, width;
-
-	y1 = rect->y1;
-	y2 = min((unsigned int)rect->y2, fb->height);
-	x = rect->x1;
-	width = drm_rect_width(rect);
-
-	header->header = cpu_to_be16(0xff00);
-	header->x = x / 16;
-	header->y = cpu_to_be16(y1);
-	header->width = width / 16;
-	header->height = cpu_to_be16(drm_rect_height(rect));
-	dst += sizeof(*header);
-
-	/* UYVY is 2 bytes per pixel */
-	fb_map = IOSYS_MAP_INIT_OFFSET(src, y1 * fb->pitches[0]);
-
-	for (i = y1; i < y2; i++) {
-		iosys_map_memcpy_from(dst, &fb_map, x * 2, width * 2);
-
-		iosys_map_incr(&fb_map, fb->pitches[0]);
-		dst += width * 2;
-	}
-
-	memcpy(dst, ms912x_end_of_buffer, sizeof(ms912x_end_of_buffer));
-	return 0;
+	dst->x1 = min(dst->x1, a->x1);
+	dst->y1 = min(dst->y1, a->y1);
+	dst->x2 = max(dst->x2, a->x2);
+	dst->y2 = max(dst->y2, a->y2);
 }
 
-int ms912x_fb_send_rect(struct drm_framebuffer *fb, const struct iosys_map *map,
-			struct drm_rect *rect)
+/* Merge rects that overlap or are closer than @gap. Returns the new count. */
+static int ms912x_coalesce(struct drm_rect *r, int n, int gap)
 {
-	int ret = 0, idx;
-	struct ms912x_device *ms912x = to_ms912x(fb->dev);
-	struct drm_device *drm = &ms912x->drm;
-	struct ms912x_usb_request *current_request;
-	int x, width;
+	bool changed = true;
+	int i, j;
 
-	/* Seems like hardware can only update framebuffer 
-	 * in multiples of 16 horizontally
-	 */
-	x = ALIGN_DOWN(rect->x1, 16);
-	/* Resolutions that are not a multiple of 16 like 1366*768 
-	 * need to be aligned
-	 */
-	width = min(ALIGN(rect->x2, 16), ALIGN_DOWN((int)fb->width, 16)) - x;
-	rect->x1 = x;
-	rect->x2 = x + width;
-	current_request = &ms912x->requests[ms912x->current_request];
-
-	if (!drm_dev_enter(drm, &idx))
-		return -ENODEV;
-
-	/* The target buffer must be free BEFORE we write into it: converting
-	 * into a buffer that is still being sent corrupts the image on screen.
-	 * Wait a little; if the USB bus is still busy, drop this frame (the
-	 * caller merges the rect and sends it with the next update).
-	 */
-	if (!wait_for_completion_timeout(&current_request->done,
-					 msecs_to_jiffies(20))) {
-		ret = -ETIMEDOUT;
-		goto dev_exit;
+	while (changed) {
+		changed = false;
+		for (i = 0; i < n; i++) {
+			for (j = i + 1; j < n; j++) {
+				if (r[i].x1 > r[j].x2 + gap ||
+				    r[j].x1 > r[i].x2 + gap ||
+				    r[i].y1 > r[j].y2 + gap ||
+				    r[j].y1 > r[i].y2 + gap)
+					continue;
+				ms912x_bbox(&r[i], &r[j]);
+				r[j--] = r[--n];
+				changed = true;
+			}
+		}
 	}
+	return n;
+}
 
-	ret = drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE);
-	if (ret < 0)
-		goto release_request;
+/* Add @rect to the dirty list (at most MS912X_MAX_RECTS). */
+void ms912x_add_dirty(struct ms912x_device *ms912x, const struct drm_rect *rect)
+{
+	struct drm_rect *r = ms912x->dirty;
+	int i, n = ms912x->n_dirty;
 
-    /* DEBUG: Identify format */
-    {
-        static u32 last_fmt = 0;
-        if (fb->format->format != last_fmt) {
-            printk(KERN_INFO "ms912x: format change detected: %p4cc\n", &fb->format->format);
-            last_fmt = fb->format->format;
-        }
-    }
+	if (n < MS912X_MAX_RECTS) {
+		r[n++] = *rect;
+		ms912x->n_dirty = ms912x_coalesce(r, n, ms912x_param_gap);
+		return;
+	}
+	for (i = 1; i < n; i++)
+		ms912x_bbox(&r[0], &r[i]);
+	ms912x_bbox(&r[0], rect);
+	ms912x->n_dirty = 1;
+}
 
-	if (fb->format->format == DRM_FORMAT_UYVY)
-		ret = ms912x_fb_uyvy_to_uyvy(current_request, map, fb, rect);
-	else
-		ret = ms912x_fb_xrgb8888_to_yuv422(current_request, map, fb, rect);
-	
-	drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
-	if (ret < 0)
-		goto release_request;
+void ms912x_mark_full_dirty(struct ms912x_device *ms912x)
+{
+	drm_rect_init(&ms912x->dirty[0], 0, 0, ms912x->last_w, ms912x->last_h);
+	ms912x->n_dirty = 1;
+	ms912x->n_prev = 0;
+}
 
-	reinit_completion(&current_request->done);
+/* The device only takes x and width in multiples of 16. Resolutions like
+ * 1366x768 lose the last few columns.
+ */
+static void ms912x_align_rect(struct ms912x_device *ms912x, struct drm_rect *r)
+{
+	r->x1 = ALIGN_DOWN(r->x1, 16);
+	r->x2 = min(ALIGN(r->x2, 16), ALIGN_DOWN((int)ms912x->last_w, 16));
+	r->y2 = min_t(int, r->y2, ms912x->last_h);
+}
 
-	current_request->transfer_len = width * 2 * drm_rect_height(rect) + 16;
-	queue_work(ms912x->wq, &current_request->work);
-	ms912x->current_request = (ms912x->current_request + 1) % 4;
-	goto dev_exit;
+/*
+ * Worker: if a transfer buffer is free and something is dirty, convert the
+ * dirty area from the shadow into the buffer and queue it. Runs on every
+ * commit and whenever a transfer finishes.
+ */
+void ms912x_conv_work(struct work_struct *work)
+{
+	struct ms912x_device *ms912x =
+		container_of(work, struct ms912x_device, conv_work);
+	struct ms912x_usb_request *req;
+	struct drm_rect list[2 * MS912X_MAX_RECTS], bbox;
+	int nbufs = clamp(ms912x_param_nbufs, 1, MS912X_NUM_BUFS);
+	int n, i;
+	size_t len;
+	u8 *dst;
+	ktime_t t0;
 
-release_request:
-	/* The wait above consumed the buffer; hand it back on failure. */
-	complete(&current_request->done);
-dev_exit:
-	drm_dev_exit(idx);
-	return ret;
+	mutex_lock(&ms912x->lock);
+	if (!ms912x->last_valid || !ms912x->mode)
+		goto out;
+
+	if (!ms912x->n_dirty)
+		goto out;
+
+	if (ms912x->next_request >= nbufs)
+		ms912x->next_request = 0;
+	req = &ms912x->requests[ms912x->next_request];
+	if (!completion_done(&req->done))
+		goto out; /* we run again when it finishes */
+
+	n = 0;
+	for (i = 0; i < ms912x->n_dirty; i++)
+		list[n++] = ms912x->dirty[i];
+	if (ms912x_param_merge_prev)
+		for (i = 0; i < ms912x->n_prev; i++)
+			list[n++] = ms912x->prev[i];
+	for (i = 0; i < n; i++)
+		ms912x_align_rect(ms912x, &list[i]);
+	n = ms912x_coalesce(list, n, ms912x_param_gap);
+
+	/* One block per transfer. Several blocks back to back corrupt the
+	 * image, and an end mark after each block makes the device stall.
+	 */
+	bbox = list[0];
+	for (i = 1; i < n; i++)
+		ms912x_bbox(&bbox, &list[i]);
+
+	reinit_completion(&req->done);
+	t0 = ktime_get();
+	dst = req->transfer_buffer;
+	len = 0;
+	if (drm_rect_width(&bbox) > 0 && drm_rect_height(&bbox) > 0) {
+		len += ms912x_put_block(ms912x, dst, &bbox);
+		atomic64_inc(&ms912x->stats.blocks);
+	}
+	memcpy(dst + len, ms912x_end_of_buffer, sizeof(ms912x_end_of_buffer));
+	len += sizeof(ms912x_end_of_buffer);
+	req->queued = ktime_get();
+	atomic64_add(ktime_to_ns(ktime_sub(req->queued, t0)),
+		     &ms912x->stats.conv_ns);
+
+	/* What we sent now must go to the other device buffer next time */
+	for (i = 0; i < ms912x->n_dirty; i++)
+		ms912x->prev[i] = ms912x->dirty[i];
+	ms912x->n_prev = ms912x->n_dirty;
+	ms912x->n_dirty = 0;
+
+	req->transfer_len = len;
+	queue_work(ms912x->wq, &req->work);
+	ms912x->next_request = (ms912x->next_request + 1) % nbufs;
+out:
+	mutex_unlock(&ms912x->lock);
+}
+
+/* --- statistics in sysfs: /sys/bus/usb/devices/<intf>/ms912x_stats --- */
+
+static ssize_t ms912x_stats_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct ms912x_device *ms912x = usb_get_intfdata(to_usb_interface(dev));
+	struct ms912x_stats *s = &ms912x->stats;
+
+	return sysfs_emit(buf,
+			  "commits %lld\nnochange %lld\ntransfers %lld\nblocks %lld\n"
+			  "bytes %lld\nerrors %lld\nusb_ns %lld\nlat_ns %lld\n"
+			  "conv_ns %lld\ndiff_ns %lld\nusb_max_ns %lld\ntime_ns %lld\n",
+			  atomic64_read(&s->commits), atomic64_read(&s->nochange),
+			  atomic64_read(&s->transfers), atomic64_read(&s->blocks),
+			  atomic64_read(&s->bytes), atomic64_read(&s->errors),
+			  atomic64_read(&s->usb_ns), atomic64_read(&s->lat_ns),
+			  atomic64_read(&s->conv_ns), atomic64_read(&s->diff_ns),
+			  atomic64_read(&s->usb_max_ns), ktime_get_ns());
+}
+
+static ssize_t ms912x_stats_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct ms912x_device *ms912x = usb_get_intfdata(to_usb_interface(dev));
+
+	atomic64_set(&ms912x->stats.usb_max_ns, 0);
+	return count;
+}
+
+static DEVICE_ATTR(ms912x_stats, 0644, ms912x_stats_show, ms912x_stats_store);
+
+int ms912x_stats_init(struct ms912x_device *ms912x)
+{
+	return device_create_file(&ms912x->intf->dev, &dev_attr_ms912x_stats);
+}
+
+void ms912x_stats_fini(struct ms912x_device *ms912x)
+{
+	device_remove_file(&ms912x->intf->dev, &dev_attr_ms912x_stats);
 }

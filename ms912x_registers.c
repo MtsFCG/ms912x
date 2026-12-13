@@ -101,7 +101,9 @@ int ms912x_set_resolution(struct ms912x_device *ms912x,
 	if (ret < 0)
 		return ret;
 
-	/* Write resolution */
+	/* Write input size and format (UPDATE_IN_INFO). The chip has no
+	 * scaler: a smaller input than the output mode shows up tiled.
+	 */
 	resolution_request.width = cpu_to_be16(width);
 	resolution_request.height = cpu_to_be16(height);
 	resolution_request.pixel_format = cpu_to_be16(pixel_format);

@@ -19,7 +19,8 @@
 #define DRIVER_MINOR 5
 #define DRIVER_PATCHLEVEL 0
 
-#define MS912X_TOTAL_URBS 8
+#define MS912X_NUM_BUFS 4
+#define MS912X_MAX_RECTS 16
 
 struct ms912x_usb_request {
 	void *transfer_buffer;
@@ -31,10 +32,24 @@ struct ms912x_usb_request {
 	struct work_struct work;
 	struct timer_list timer;
 	struct completion done;
-	void *conversion_buffer;
+	ktime_t queued;
 };
 
 #define MS912X_MAX_FRAME (2048 * 2048 * 4)
+
+struct ms912x_stats {
+	atomic64_t commits;	/* plane updates with damage */
+	atomic64_t nochange;	/* commits whose damage did not change pixels */
+	atomic64_t transfers;	/* bulk transfers sent */
+	atomic64_t blocks;	/* rect blocks sent (several per transfer) */
+	atomic64_t bytes;
+	atomic64_t errors;
+	atomic64_t usb_ns;	/* time inside usb_sg_wait */
+	atomic64_t lat_ns;	/* converted -> transfer done */
+	atomic64_t conv_ns;	/* shadow -> UYVY conversion */
+	atomic64_t diff_ns;	/* fb -> shadow compare + copy */
+	atomic64_t usb_max_ns;
+};
 
 struct ms912x_device {
 	struct drm_device drm;
@@ -43,30 +58,40 @@ struct ms912x_device {
 
 	struct drm_connector connector;
 	struct drm_simple_display_pipe display_pipe;
-	
-	struct drm_rect update_rect;
 
-	/* Increased buffer count for better pipelining 
-	 * (Quad Buffering)
+	/* Transfer buffers. A worker converts the dirty area from the shadow
+	 * copy into a free buffer and queues it on @wq; commits never wait
+	 * for USB.
 	 */
-	int current_request;
-	struct ms912x_usb_request requests[4];
+	int next_request;
+	struct ms912x_usb_request requests[MS912X_NUM_BUFS];
 
 	/* Ordered queue: transfers go out one at a time, in order.
 	 * Parallel usb_sg requests on the same bulk endpoint interleave
 	 * their URBs and corrupt the image.
 	 */
 	struct workqueue_struct *wq;
+	struct work_struct conv_work;
 
-	/* Copy of the last frame sent, to compute the real damage.
-	 * Some compositors (KWin on a secondary GPU) always report full-screen
-	 * damage; sending 4 MB per cursor move saturates USB 2.0.
+	/* Copy of the framebuffer (format of the last fb). Compared against
+	 * new frames to find what really changed (KWin on a secondary GPU
+	 * always reports full-screen damage) and converted from by the worker.
+	 * @lock protects the shadow, the rect lists and the mode.
 	 */
+	struct mutex lock;
 	u8 *last_frame;
 	bool last_valid;
-	u32 last_w, last_h, last_fmt;
-};
+	u32 last_w, last_h, last_fmt, last_pitch;
+	struct drm_rect dirty[MS912X_MAX_RECTS];
+	int n_dirty;
+	/* Rects sent in the previous transfer (device double buffers) */
+	struct drm_rect prev[MS912X_MAX_RECTS];
+	int n_prev;
 
+	const struct ms912x_mode *mode;
+
+	struct ms912x_stats stats;
+};
 struct ms912x_request {
 	u8 type;
 	__be16 addr;
@@ -127,8 +152,15 @@ int ms912x_set_resolution(struct ms912x_device *ms912x,
 int ms912x_power_on(struct ms912x_device *ms912x);
 int ms912x_power_off(struct ms912x_device *ms912x);
 
-int ms912x_fb_send_rect(struct drm_framebuffer *fb, const struct iosys_map *map,
-			struct drm_rect *rect);
+void ms912x_conv_work(struct work_struct *work);
+void ms912x_mark_full_dirty(struct ms912x_device *ms912x);
+void ms912x_add_dirty(struct ms912x_device *ms912x, const struct drm_rect *rect);
+int ms912x_stats_init(struct ms912x_device *ms912x);
+void ms912x_stats_fini(struct ms912x_device *ms912x);
+
+extern int ms912x_param_merge_prev;
+extern int ms912x_param_nbufs;
+extern int ms912x_param_gap;
 
 void ms912x_free_request(struct ms912x_usb_request *request);
 int ms912x_init_request(struct ms912x_device *ms912x,
