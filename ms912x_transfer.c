@@ -329,13 +329,16 @@ static ssize_t ms912x_stats_show(struct device *dev,
 	return sysfs_emit(buf,
 			  "commits %lld\nnochange %lld\ntransfers %lld\nblocks %lld\n"
 			  "bytes %lld\nerrors %lld\nusb_ns %lld\nlat_ns %lld\n"
-			  "conv_ns %lld\ndiff_ns %lld\nusb_max_ns %lld\ntime_ns %lld\n",
+			  "conv_ns %lld\ndiff_ns %lld\nusb_max_ns %lld\ntime_ns %lld\n"
+			  "access_ns %lld\nlock_ns %lld\nread_ns %lld\n",
 			  atomic64_read(&s->commits), atomic64_read(&s->nochange),
 			  atomic64_read(&s->transfers), atomic64_read(&s->blocks),
 			  atomic64_read(&s->bytes), atomic64_read(&s->errors),
 			  atomic64_read(&s->usb_ns), atomic64_read(&s->lat_ns),
 			  atomic64_read(&s->conv_ns), atomic64_read(&s->diff_ns),
-			  atomic64_read(&s->usb_max_ns), ktime_get_ns());
+			  atomic64_read(&s->usb_max_ns), ktime_get_ns(),
+			  atomic64_read(&s->access_ns), atomic64_read(&s->lock_ns),
+			  atomic64_read(&s->read_ns));
 }
 
 static ssize_t ms912x_stats_store(struct device *dev,

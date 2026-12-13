@@ -3,6 +3,7 @@
 #include <linux/module.h>
 
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_cache.h>
 #include <drm/drm_crtc_helper.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
@@ -176,11 +177,45 @@ static int ms912x_pipe_check(struct drm_simple_display_pipe *pipe,
 	return 0;
 }
 
+static int ms912x_param_wc_read = 1;
+module_param_named(wc_read, ms912x_param_wc_read, int, 0644);
+MODULE_PARM_DESC(wc_read, "Read the framebuffer with streaming loads (fast on write-combined GPU buffers)");
+
+/*
+ * Copy @len bytes at byte @off of row @y of the framebuffer to @dst.
+ * The framebuffer usually comes from the GPU (dma-buf) in write-combined
+ * memory, where plain loads are 10-30x slower than with drm_memcpy_from_wc.
+ */
+static void ms912x_read_row_raw(struct drm_framebuffer *fb,
+			    const struct iosys_map *map, int y, size_t off,
+			    size_t len, void *dst)
+{
+	struct iosys_map src = *map, d = IOSYS_MAP_INIT_VADDR(dst);
+
+	iosys_map_incr(&src, y * fb->pitches[0] + off);
+	if (ms912x_param_wc_read)
+		drm_memcpy_from_wc(&d, &src, len);
+	else if (src.is_iomem)
+		memcpy_fromio(dst, src.vaddr_iomem, len);
+	else
+		memcpy(dst, src.vaddr, len);
+}
+
+static void ms912x_read_row(struct drm_framebuffer *fb,
+			    const struct iosys_map *map, int y, size_t off,
+			    size_t len, void *dst)
+{
+	ktime_t t0 = ktime_get();
+
+	ms912x_read_row_raw(fb, map, y, off, len, dst);
+	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), t0)),
+		     &to_ms912x(fb->dev)->stats.read_ns);
+}
+
 /*
  * Copy the damaged area of the framebuffer into the shadow, comparing row
  * by row, and add what really changed to the dirty list. Rows that change
- * close together form one rect; separate areas (a clock and the mouse, say)
- * stay separate. Called with ms912x->lock held.
+ * close together form one rect. Called with ms912x->lock held.
  */
 static void ms912x_update_shadow(struct ms912x_device *ms912x,
 				 struct drm_framebuffer *fb,
@@ -190,6 +225,7 @@ static void ms912x_update_shadow(struct ms912x_device *ms912x,
 	unsigned int cpp = fb->format->cpp[0];
 	unsigned int spitch = fb->width * cpp;
 	u8 *shadow = ms912x->last_frame;
+	u8 *row = ms912x->row_buf;
 	struct drm_rect rect = *damage, band;
 	int y, gap = max(ms912x_param_gap, 1);
 	bool in_band = false;
@@ -214,56 +250,47 @@ static void ms912x_update_shadow(struct ms912x_device *ms912x,
 	rect.y2 = min_t(int, rect.y2, fb->height);
 	if (rect.x2 <= rect.x1 || rect.y2 <= rect.y1)
 		return;
-	off = rect.x1 * cpp;
-	len = drm_rect_width(&rect) * cpp;
+	/* 16-byte aligned spans let drm_memcpy_from_wc use streaming loads */
+	off = ALIGN_DOWN(rect.x1 * cpp, 16);
+	len = min_t(size_t, ALIGN(rect.x2 * cpp, 16), spitch) - off;
+	rect.x1 = off / cpp;
+	rect.x2 = DIV_ROUND_UP(off + len, cpp);
 
 	/* Already waiting to be sent: just refresh the copy, no compare */
 	for (y = 0; y < ms912x->n_dirty; y++) {
 		const struct drm_rect *d = &ms912x->dirty[y];
 
 		if (d->x1 <= rect.x1 && d->y1 <= rect.y1 &&
-		    d->x2 >= rect.x2 && d->y2 >= rect.y2 && !map->is_iomem) {
+		    d->x2 >= rect.x2 && d->y2 >= rect.y2) {
 			for (y = rect.y1; y < rect.y2; y++)
-				memcpy(shadow + y * spitch + off,
-				       (const u8 *)map->vaddr +
-					       y * fb->pitches[0] + off,
-				       len);
+				ms912x_read_row(fb, map, y, off, len,
+						shadow + y * spitch + off);
 			return;
 		}
 	}
 
-	if (map->is_iomem) {
-		/* Cannot compare cheaply: take the damage as is */
-		for (y = rect.y1; y < rect.y2; y++) {
-			struct iosys_map m = *map;
-
-			iosys_map_incr(&m, y * fb->pitches[0]);
-			iosys_map_memcpy_from(shadow + y * spitch + off, &m,
-					      off, len);
-		}
-		ms912x_add_dirty(ms912x, &rect);
-		return;
-	}
-
 	for (y = rect.y1; y < rect.y2; y++) {
-		const u8 *s = (const u8 *)map->vaddr + y * fb->pitches[0] + off;
 		u8 *d = shadow + y * spitch + off;
 		int x1, x2;
 
-		if (!memcmp(s, d, len)) {
+		ms912x_read_row(fb, map, y, off, len, row);
+		/* Kernel memcmp is a byte loop on x86: compare 8 bytes at a time */
+		for (a = 0; a < len; a += 8)
+			if (*(u64 *)(row + a) != *(u64 *)(d + a))
+				break;
+		if (a >= len) {
 			if (in_band && y - band.y2 >= gap) {
 				ms912x_add_dirty(ms912x, &band);
 				in_band = false;
 			}
 			continue;
 		}
-		for (a = 0; a < len && s[a] == d[a]; a++)
-			;
-		for (b = len; b > a && s[b - 1] == d[b - 1]; b--)
-			;
-		x1 = rect.x1 + a / cpp;
-		x2 = rect.x1 + DIV_ROUND_UP(b, cpp);
-		memcpy(d + a, s + a, b - a);
+		for (b = len; b > a; b -= 8)
+			if (*(u64 *)(row + b - 8) != *(u64 *)(d + b - 8))
+				break;
+		x1 = (off + a) / cpp;
+		x2 = DIV_ROUND_UP(off + b, cpp);
+		memcpy(d + a, row + a, b - a);
 		if (in_band) {
 			band.x1 = min(band.x1, x1);
 			band.x2 = max(band.x2, x2);
@@ -288,18 +315,23 @@ static void ms912x_pipe_update(struct drm_simple_display_pipe *pipe,
 	struct drm_rect damage;
 	int n_before, idx;
 	u64 dirty_before;
-	ktime_t t0;
+	ktime_t t0, t1;
 
 	if (!fb || !drm_atomic_helper_damage_merged(old_state, state, &damage))
 		return;
 	ms912x = to_ms912x(fb->dev);
-	if (!ms912x->last_frame || !drm_dev_enter(fb->dev, &idx))
+	if (!ms912x->last_frame || !ms912x->row_buf ||
+	    !drm_dev_enter(fb->dev, &idx))
 		return;
+	t0 = ktime_get();
 	if (drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE))
 		goto exit;
+	t1 = ktime_get();
+	atomic64_add(ktime_to_ns(ktime_sub(t1, t0)), &ms912x->stats.access_ns);
 
 	t0 = ktime_get();
 	mutex_lock(&ms912x->lock);
+	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), t0)), &ms912x->stats.lock_ns);
 	n_before = ms912x->n_dirty;
 	dirty_before = n_before ? (u64)drm_rect_width(&ms912x->dirty[0]) << 32 |
 					  drm_rect_height(&ms912x->dirty[0]) : 0;
@@ -313,7 +345,9 @@ static void ms912x_pipe_update(struct drm_simple_display_pipe *pipe,
 		     &ms912x->stats.diff_ns);
 	atomic64_inc(&ms912x->stats.commits);
 
+	t0 = ktime_get();
 	drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
+	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), t0)), &ms912x->stats.access_ns);
 	queue_work(system_highpri_wq, &ms912x->conv_work);
 exit:
 	drm_dev_exit(idx);
@@ -377,7 +411,8 @@ static int ms912x_usb_probe(struct usb_interface *interface,
 
 	/* Shadow copy of the screen: diffing and conversion work from it */
 	ms912x->last_frame = vmalloc(MS912X_MAX_FRAME);
-	if (!ms912x->last_frame) {
+	ms912x->row_buf = kmalloc(2048 * 4, GFP_KERNEL);
+	if (!ms912x->last_frame || !ms912x->row_buf) {
 		ret = -ENOMEM;
 		goto err_free_requests;
 	}
@@ -428,6 +463,7 @@ err_free_requests:
 		ms912x_free_request(&ms912x->requests[i]);
 	destroy_workqueue(ms912x->wq);
 	vfree(ms912x->last_frame);
+	kfree(ms912x->row_buf);
 err_put_device:
 	put_device(ms912x->dmadev);
 	return ret;
@@ -456,6 +492,8 @@ static void ms912x_usb_disconnect(struct usb_interface *interface)
 	destroy_workqueue(ms912x->wq);
 	vfree(ms912x->last_frame);
 	ms912x->last_frame = NULL;
+	kfree(ms912x->row_buf);
+	ms912x->row_buf = NULL;
 	put_device(ms912x->dmadev);
 	ms912x->dmadev = NULL;
 }

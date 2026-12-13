@@ -34,9 +34,16 @@ Lo que sí se ganó:
 | Diff con tolerancia (ignorar diferencias chicas) | Con un video comprimido casi estático, el 85 % de los píxeles cambia entre cuadros; recién con error ≥16/255 por canal (visible) baja a 16 % de bloques | Descartado |
 | Conversión AVX2 con croma vectorizado | Salida idéntica bit a bit; 4,6–6,2 → 1,9 ms por cuadro 1080p (espacio de usuario) | **Adoptada** |
 | Diff: solo copiar si la zona ya está pendiente | 6,1 → 4,5 ms por commit con video en 720p | **Adoptado** |
+| Leer el framebuffer con `drm_memcpy_from_wc` (memoria write-combined) | Diff 5,3–5,9 → 5,0–5,2 ms: la lectura solo cuesta 0,8 ms por commit; el buffer de KWin no es write-combined aquí | Se deja (no daña y sirve con otras GPU); parámetro `wc_read` |
+| Comparar de a 8 bytes en vez de `memcmp` | El `memcmp` del kernel en x86-64 es un bucle byte a byte. Diff 5,3–6,4 → **2,1 ms** por commit con video 720p | **Adoptado** |
 | Envío desde un worker con la copia sombra | Commits sin espera, nunca se pierde el último cuadro | **Adoptado** |
 
-Costo de CPU dentro del kernel con el driver final: conversión ~3,5 ms por
+Uso de CPU con video 720p: ~22 % de un núcleo → **~13 %** tras comparar de a
+8 bytes (diff 2,1 ms × 30 commits/s + conversión 3,6 ms × 19 envíos/s). Con
+el gobernador `powersave` la CPU corre a ~1 GHz, por eso la conversión en el
+kernel tarda el doble que en la prueba aislada.
+
+Costo de CPU dentro del kernel antes de ese cambio: conversión ~3,5 ms por
 cuadro 720p y ~7,5 ms por cuadro 1080p; diff 1–13 ms por commit según cuánto
 cambie (13 ms = video 1080p donde cambia todo). Frente a los 63–133 ms del USB
 no es el cuello de botella.
@@ -59,6 +66,7 @@ no es el cuello de botella.
 | `nbufs` | 1 | Búferes en vuelo (1–4). Más búferes no aumentan la tasa, solo el retraso |
 | `merge_prev` | 1 | Reenvía la zona del envío anterior. En 0 parpadean zonas que cambian poco |
 | `gap` | 16 | Distancia (px) para juntar zonas cambiadas cercanas |
+| `wc_read` | 1 | Leer el framebuffer con `drm_memcpy_from_wc` |
 
 ## Medir
 
@@ -68,7 +76,8 @@ tools/medir.py 10 etiqueta      # sin root: lee /sys/bus/usb/devices/*/ms912x_st
 
 Muestra commits/s, envíos/s, KB por envío, MB/s, % de tiempo con el USB ocupado,
 MB/s efectivos del USB, latencia (cuadro convertido → transferido), costo de
-conversión y de diff, errores y la transferencia más lenta.
+conversión y de diff (desglosado en acceso al buffer, espera del lock y
+lectura), errores y la transferencia más lenta.
 
 Para probar parámetros sin sudo en cada cambio:
 `sudo tools/recargar.sh --pruebas` los deja escribibles hasta la próxima recarga.

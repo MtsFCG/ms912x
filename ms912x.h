@@ -48,6 +48,9 @@ struct ms912x_stats {
 	atomic64_t lat_ns;	/* converted -> transfer done */
 	atomic64_t conv_ns;	/* shadow -> UYVY conversion */
 	atomic64_t diff_ns;	/* fb -> shadow compare + copy */
+	atomic64_t access_ns;	/* begin/end_cpu_access */
+	atomic64_t lock_ns;	/* waiting for the shadow lock */
+	atomic64_t read_ns;	/* reading framebuffer rows */
 	atomic64_t usb_max_ns;
 };
 
@@ -80,6 +83,7 @@ struct ms912x_device {
 	 */
 	struct mutex lock;
 	u8 *last_frame;
+	u8 *row_buf;		/* one framebuffer row, cached memory */
 	bool last_valid;
 	u32 last_w, last_h, last_fmt, last_pitch;
 	struct drm_rect dirty[MS912X_MAX_RECTS];
