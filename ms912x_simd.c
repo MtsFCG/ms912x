@@ -8,6 +8,9 @@
  * We use GCC vector extensions for AVX2 performance in kernel space.
  */
 typedef u32 v8si __attribute__ ((vector_size (32)));
+/* Same, for loads from addresses that may not be 32-byte aligned */
+typedef u32 v8si_u __attribute__ ((vector_size (32), aligned (4)));
+typedef u32 v4si_u __attribute__ ((vector_size (16), aligned (1)));
 
 /* Coefficients for RGB to YUV logic, matching ms912x_transfer.c */
 
@@ -38,36 +41,29 @@ void ms912x_xrgb_to_yuv422_avx2(u8 *dst, const u32 *src, int width)
 	int i;
 	int dst_offset = 0;
 
-	/* Process 8 pixels at a time (32 bytes XRGB -> 16 bytes YUV422) 
-	 * Using GCC vector extensions to allow AVX2 vectorization.
-	 */
-	for (i = 0; i < (width & ~7); i += 8) {
-		v8si p = *(const v8si *)&src[i];
+	const v8si m = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+	const v8si even = { 0, 0, 2, 2, 4, 4, 6, 6 };
+	const v8si odd = { 1, 1, 3, 3, 5, 5, 7, 7 };
+	const v8si next = { 1, 2, 3, 4, 5, 6, 7, 7 };
 
-		/* Extract channels */
-		v8si r = (p >> 16) & (v8si){0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-		v8si g = (p >> 8) & (v8si){0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-		v8si b = p & (v8si){0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+	/* 8 pixels at a time (32 bytes XRGB -> 16 bytes UYVY), chroma included */
+	for (i = 0; i + 8 <= width; i += 8) {
+		v8si p = *(const v8si_u *)&src[i];
+		v8si r = (p >> 16) & m, g = (p >> 8) & m, b = p & m;
+		v8si y = (1048576 + r * 16763 + g * 32904 + b * 6391) >> 16;
+		/* Average of each pixel pair, in lanes 0, 2, 4, 6 */
+		v8si ra = (__builtin_shuffle(r, even) + __builtin_shuffle(r, odd)) >> 1;
+		v8si ga = (__builtin_shuffle(g, even) + __builtin_shuffle(g, odd)) >> 1;
+		v8si ba = (__builtin_shuffle(b, even) + __builtin_shuffle(b, odd)) >> 1;
+		v8si u = (8388608 - ra * 9676 - ga * 18996 + ba * 28672) >> 16;
+		v8si v = (8388608 + ra * 28672 - ga * 24009 - ba * 4663) >> 16;
+		/* Lane 2k becomes U | Y0 << 8 | V << 16 | Y1 << 24 */
+		v8si w = (u & m) | ((y & m) << 8) | ((v & m) << 16) |
+			 (__builtin_shuffle(y, next) << 24);
 
-		/* Y = (1048576 + 16763 * r + 32904 * g + 6391 * b) >> 16 */
-		v8si y = (v8si){1048576, 1048576, 1048576, 1048576, 1048576, 1048576, 1048576, 1048576};
-		y += (r * 16763) + (g * 32904) + (b * 6391);
-		y >>= 16;
-
-		/* Chroma (average every 2 pixels) */
-		for (int j = 0; j < 8; j += 2) {
-			u32 r_avg = (r[j] + r[j+1]) / 2;
-			u32 g_avg = (g[j] + g[j+1]) / 2;
-			u32 b_avg = (b[j] + b[j+1]) / 2;
-
-			u32 u = (8388608 - 9676 * r_avg - 18996 * g_avg + 28672 * b_avg) >> 16;
-			u32 v = (8388608 + 28672 * r_avg - 24009 * g_avg - 4663 * b_avg) >> 16;
-
-			dst[dst_offset++] = (u8)u;
-			dst[dst_offset++] = (u8)y[j];
-			dst[dst_offset++] = (u8)v;
-			dst[dst_offset++] = (u8)y[j+1];
-		}
+		*(v4si_u *)(dst + dst_offset) =
+			__builtin_shufflevector(w, w, 0, 2, 4, 6);
+		dst_offset += 16;
 	}
 
 	/* Fallback for remaining pixels */
