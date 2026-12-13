@@ -56,7 +56,27 @@ Para confirmar que el driver se ha cargado correctamente y está funcionando:
    dkms status ms912x
    ```
 
-## 5. Desinstalación
+## 5. Recargar tras cambiar el código
+
+`/usr/src/ms912x-0.5.0` es una copia: después de editar el repo hay que
+recopiar y recompilar (`dkms install --force` solo no recompila). El script lo
+hace todo y recarga el módulo sin desenchufar el adaptador:
+
+```bash
+sudo tools/recargar.sh
+```
+
+Si al reconectar la pantalla vuelve a 1080p y se prefiere 720p (doble de
+cuadros por segundo en video):
+
+```bash
+kscreen-doctor output.HDMI-A-2.mode.1280x720@60
+```
+
+Si el adaptador queda trabado (envíos cancelados a los 5 s), desenchufarlo y
+volver a enchufarlo.
+
+## 6. Desinstalación
 
 Si necesitas eliminar el driver por completo:
 ```bash
